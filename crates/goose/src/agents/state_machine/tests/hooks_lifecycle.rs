@@ -3,10 +3,17 @@ use rmcp::model::{Annotations, Role, TextContent};
 use serde_json::Value;
 
 use super::calculator_extension::{value, ADD, DIVIDE};
-use super::pipeline::{test_pipeline, MessageKind::Agent, MessageKind::ToolResponse, MAX_TURNS};
+use super::pipeline::{
+    test_pipeline, MessageKind::Agent, MessageKind::Confirmation, MessageKind::ToolResponse,
+    MAX_TURNS,
+};
+use crate::agents::tool_execution::DECLINED_RESPONSE;
 use crate::config::permission::PermissionLevel;
 use crate::config::GooseMode;
-use crate::conversation::message::{Message, MessageContent, SystemNotificationType};
+use crate::conversation::message::{
+    ActionRequiredData, Message, MessageContent, SystemNotificationType,
+};
+use crate::permission::Permission;
 use oi_kit_agent::final_output::FINAL_OUTPUT_NOT_ALONE_MESSAGE;
 use oi_kit_agent::final_output::FINAL_OUTPUT_TOOL_NAME;
 
@@ -1467,5 +1474,182 @@ async fn a_call_that_finished_before_stop_still_gets_its_post_hook() -> Result<(
     let posts = env.payloads("post.log");
     assert_eq!(posts.len(), 1);
     assert_eq!(posts[0]["tool_call_id"], "call_add");
+    Ok(())
+}
+
+const ASK_FOR_APPROVAL_AND_RECORD_SCRIPT: &str = "#!/bin/sh\ncat >> \"$PLUGIN_ROOT/pre.log\"\nprintf '\\n' >> \"$PLUGIN_ROOT/pre.log\"\nprintf '%s' '{\"decision\":\"ask\",\"reason\":\"this call spends money\"}'\n";
+
+/// auto-ask: a hook that asks for approval prompts in Auto mode, the matching
+/// call waits for the user, and it runs only when the user approves it.
+#[tokio::test]
+async fn auto_mode_prompts_when_a_pre_tool_use_hook_asks() -> Result<()> {
+    let env = RecordingHookEnv::new(&[
+        (
+            "PreToolUse",
+            "^calculator__add$",
+            "pre.sh",
+            ASK_FOR_APPROVAL_AND_RECORD_SCRIPT,
+        ),
+        ("PreToolUseResult", "", "result.sh", RECORD_RESULT_SCRIPT),
+    ]);
+    let (pipeline, api) = test_pipeline().await?;
+    let pipeline = pipeline
+        .with_hook_manager(env.hook_manager())
+        .with_goose_mode(GooseMode::Auto)
+        .await;
+    api.on("add one").calls([("spend", ADD, value(1))]);
+    api.on("result: 1").reply("done");
+
+    let awaiting = pipeline.run(["add one"]).await?;
+    assert_eq!(
+        pipeline.calculator_total(),
+        0,
+        "the tool must wait for approval"
+    );
+    awaiting.assert_message(-1, Confirmation, "this call spends money");
+
+    let results = env.payloads("result.log");
+    assert_eq!(results.len(), 1);
+    assert_eq!(results[0]["decision"], "ask");
+    assert_eq!(results[0]["asked_by"], "test-plugin");
+    assert_eq!(results[0]["reason"], "this call spends money");
+    assert!(results[0].get("blocked_by").is_none());
+    assert!(results[0].get("cause").is_none());
+
+    pipeline.confirm("spend", Permission::AllowOnce).await?;
+    let approved = pipeline.resume().await?;
+    approved.assert_message(-2, ToolResponse, "result: 1");
+    approved.assert_message(-1, Agent, "done");
+    assert_eq!(pipeline.calculator_total(), 1);
+    assert_eq!(env.payloads("pre.log").len(), 1, "the hook runs once");
+
+    api.on("add two").calls([("declined", ADD, value(2))]);
+    api.on(DECLINED_RESPONSE).reply("I will not retry it");
+    let awaiting = pipeline.run(["add two"]).await?;
+    awaiting.assert_message(-1, Confirmation, "this call spends money");
+    pipeline.confirm("declined", Permission::DenyOnce).await?;
+    let declined = pipeline.resume().await?;
+    declined.assert_message(-2, ToolResponse, DECLINED_RESPONSE);
+    declined.assert_message(-1, Agent, "I will not retry it");
+    assert_eq!(
+        pipeline.calculator_total(),
+        1,
+        "a declined call must not run"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn auto_mode_hook_ask_prompts_even_when_the_tool_is_always_allowed() -> Result<()> {
+    let env = RecordingHookEnv::new(&[(
+        "PreToolUse",
+        "^calculator__add$",
+        "pre.sh",
+        ASK_FOR_APPROVAL_AND_RECORD_SCRIPT,
+    )]);
+    let (pipeline, api) = test_pipeline().await?;
+    let pipeline = pipeline
+        .with_hook_manager(env.hook_manager())
+        .with_goose_mode(GooseMode::Auto)
+        .await;
+    pipeline.set_permission(ADD, PermissionLevel::AlwaysAllow);
+    api.on("add one").calls([("spend", ADD, value(1))]);
+    api.on("result: 1").reply("done");
+
+    let awaiting = pipeline.run(["add one"]).await?;
+    assert_eq!(pipeline.calculator_total(), 0);
+    awaiting.assert_message(-1, Confirmation, "this call spends money");
+
+    pipeline.confirm("spend", Permission::AllowOnce).await?;
+    let result = pipeline.resume().await?;
+    result.assert_message(-1, Agent, "done");
+    assert_eq!(pipeline.calculator_total(), 1);
+    Ok(())
+}
+
+#[tokio::test]
+async fn auto_mode_hook_ask_only_prompts_for_matching_calls() -> Result<()> {
+    let env = RecordingHookEnv::new(&[(
+        "PreToolUse",
+        "^other__tool$",
+        "pre.sh",
+        ASK_FOR_APPROVAL_AND_RECORD_SCRIPT,
+    )]);
+    let (pipeline, api) = test_pipeline().await?;
+    let pipeline = pipeline
+        .with_hook_manager(env.hook_manager())
+        .with_goose_mode(GooseMode::Auto)
+        .await;
+    api.on("add one").calls([("allowed", ADD, value(1))]);
+    api.on("result: 1").reply("done");
+
+    let result = pipeline.run(["add one"]).await?;
+    result.assert_message(-2, ToolResponse, "result: 1");
+    result.assert_message(-1, Agent, "done");
+    assert_eq!(pipeline.calculator_total(), 1);
+    assert!(env.payloads("pre.log").is_empty());
+    Ok(())
+}
+
+fn plugin_hook_manager(
+    hooks_json: &str,
+    scripts: &[(&str, &str)],
+) -> (tempfile::TempDir, crate::hooks::HookManager) {
+    use crate::plugins::discovery::{DiscoveredPlugin, PluginScope};
+    let temp_dir = tempfile::tempdir().unwrap();
+    let plugin_dir = temp_dir.path().join("test-plugin");
+    std::fs::create_dir_all(plugin_dir.join("hooks")).unwrap();
+    std::fs::write(plugin_dir.join("hooks/hooks.json"), hooks_json).unwrap();
+    for (name, body) in scripts {
+        std::fs::write(plugin_dir.join(name), body).unwrap();
+    }
+    let hook_manager = crate::hooks::HookManager::from_plugins_for_test(vec![DiscoveredPlugin {
+        name: "test-plugin".into(),
+        root: plugin_dir,
+        scope: PluginScope::Project,
+    }]);
+    (temp_dir, hook_manager)
+}
+
+#[tokio::test]
+async fn a_block_from_another_hook_wins_over_an_ask_without_prompting() -> Result<()> {
+    let hooks_json = r#"{"hooks":{"PreToolUse":[
+        {"matcher":"^calculator__add$","hooks":[{"type":"command","command":"sh ${PLUGIN_ROOT}/ask.sh"}]},
+        {"matcher":"^calculator__add$","hooks":[{"type":"command","command":"sh ${PLUGIN_ROOT}/block.sh"}]}
+    ]}}"#;
+    let (_dir, hook_manager) = plugin_hook_manager(
+        hooks_json,
+        &[
+            (
+                "ask.sh",
+                "#!/bin/sh\ncat >/dev/null\nprintf '%s' '{\"decision\":\"ask\",\"reason\":\"spends money\"}'\n",
+            ),
+            ("block.sh", "#!/bin/sh\ncat >/dev/null\necho \"never\" >&2\nexit 2\n"),
+        ],
+    );
+    let (pipeline, api) = test_pipeline().await?;
+    let pipeline = pipeline
+        .with_hook_manager(hook_manager)
+        .with_goose_mode(GooseMode::Auto)
+        .await;
+    api.on("add one").calls([("blocked", ADD, value(1))]);
+    api.on("denied by policy hook").reply("understood");
+
+    let result = pipeline.run(["add one"]).await?;
+    result.assert_message(-2, ToolResponse, "denied by policy hook");
+    result.assert_message(-1, Agent, "understood");
+    assert_eq!(pipeline.calculator_total(), 0);
+    assert!(
+        !result.conversation().messages().iter().any(|message| {
+            message.content.iter().any(|content| {
+                matches!(
+                    content,
+                    MessageContent::ActionRequired(action)
+                        if matches!(&action.data, ActionRequiredData::ToolConfirmation { .. })
+                )
+            })
+        }),
+        "a denied call must not ask for approval"
+    );
     Ok(())
 }

@@ -174,11 +174,12 @@ When a hook runs, goose writes a JSON payload to the command's stdin. Every payl
 | `last_assistant_message` | Final assistant text for the turn, on `Stop` when there is assistant output. |
 | `working_dir` | Working directory of the session, on tool events. |
 | `tool_call_id` | Stable identifier for one tool call, on `PreToolUse`, `PreToolUseResult`, `PostToolUse`, and `PostToolUseFailure`. Correlates the events of a single call, which tool name plus input cannot do when the same call repeats. |
-| `decision` | `allow` or `deny`, on `PreToolUseResult`. There is no third value. |
-| `policy_evaluated` | `true` when at least one matching `PreToolUse` hook exited 0 or returned an explicit decision (exit `2`, or `{"decision":"block"}` on stdout), on `PreToolUseResult`. A hook that exits non-zero without a decision, fails to spawn, times out, or whose payload could not be serialized does not count, and neither does the absence of a matching hook. It is an at-least-one value that stays `true` if a later hook fails. It reports that a hook ran to a conclusion, not that the conclusion was usable: read `cause` for that. |
+| `decision` | `allow`, `deny`, or `ask`, on `PreToolUseResult`. `ask` means the hook chain requested approval for the call. |
+| `policy_evaluated` | `true` when at least one matching `PreToolUse` hook exited 0 or returned an explicit decision (exit `2`, or `{"decision":"block"}` or `{"decision":"ask"}` on stdout), on `PreToolUseResult`. A hook that exits non-zero without a decision, fails to spawn, times out, or whose payload could not be serialized does not count, and neither does the absence of a matching hook. It is an at-least-one value that stays `true` if a later hook fails. It reports that a hook ran to a conclusion, not that the conclusion was usable: read `cause` for that. |
 | `blocked_by` | Plugin whose hook denied the call, on `PreToolUseResult` when `decision` is `deny`. |
-| `reason` | Message for a denial, on `PreToolUseResult` when `decision` is `deny`. For an explicit policy denial, goose derives this from exit-2 stderr or the JSON `reason` field. goose does not bound or redact hook-supplied reasons, so hooks must not include secrets. For a hook failure under `on_failure: block`, goose supplies a bounded framework-generated message that does not include command strings, plugin paths, or payload content. |
-| `cause` | Why the chain ended as it did, on `PreToolUseResult`. `policy_denial` means an explicit policy decision blocked the call. `hook_failure` means at least one hook failed to execute, to receive its payload, to produce decodable output, or to answer the decision protocol, and that failure determined or qualified the reported result. Absent only for an allow with no hook failure. |
+| `asked_by` | Plugin whose hook asked for approval, on `PreToolUseResult` when `decision` is `ask`. |
+| `reason` | Message for a denial or approval request, on `PreToolUseResult` when `decision` is `deny` or `ask`. For an explicit policy denial, goose derives this from exit-2 stderr or the JSON `reason` field. For an approval request, goose uses the JSON `reason` field when the hook supplied one. goose does not bound or redact hook-supplied reasons, so hooks must not include secrets. For a hook failure under `on_failure: block`, goose supplies a bounded framework-generated message that does not include command strings, plugin paths, or payload content. |
+| `cause` | Why the chain ended as it did, on `PreToolUseResult`. `policy_denial` means an explicit policy decision blocked the call. `hook_failure` means at least one hook failed to execute, to receive its payload, to produce decodable output, or to answer the decision protocol, and that failure determined or qualified the reported result. Absent for an allow or an ask with no hook failure. |
 
 Example payload for a tool event:
 
@@ -250,12 +251,14 @@ For the shell and file tools, `matcher_context` already carries the shell comman
 
 Most events are observation-only: goose runs the hook, logs the result, and continues regardless of what the hook returns. Two events are different—**`PreToolUse` and `Stop` can block**. A hook on any other event (including `UserPromptSubmit`, `PostToolUse`, and the `Before*`/`After*` events) cannot stop anything; a block decision from those events is ignored.
 
-A `PreToolUse` hook denies the tool call with either of two signals:
+A `PreToolUse` hook can deny the tool call, ask the user to approve it, or allow it. It denies with either of two signals:
 
 - **Exit code `2`** — goose blocks and takes the reason from **stderr**.
 - **`{"decision":"block","reason":"..."}` on stdout** — goose blocks and takes the reason from the `reason` field. goose checks stdout whenever the exit code is not `2`, so this signal is honored regardless of whether the hook exits `0` or non-zero.
 
 For the stdout signal, stdout must start with `{` and `decision` must be exactly `"block"`. If the `reason` is empty, goose substitutes `denied by plugin hook`.
+
+A `PreToolUse` hook asks for approval with **`{"decision":"ask","reason":"..."}` on stdout** instead of blocking. See [Asking for Approval](#asking-for-approval).
 
 When a `PreToolUse` hook blocks, goose does not run the tool and returns this message to the model:
 
@@ -271,11 +274,12 @@ For a blocking event, goose reads a decision out of the hook's exit status and s
 
 1. Exit `2` denies, with the reason from stderr.
 2. `{"decision":"block"}` on stdout denies, whatever the exit status.
-3. Exit `0` with empty stdout allows.
-4. Exit `0` with `{"decision":"allow"}` on stdout allows.
-5. Anything else means the hook returned no decision.
+3. `{"decision":"ask"}` on stdout asks for approval, whatever the exit status. Only `PreToolUse` honors it; on `Stop` it reads as no decision. The reason comes from the `reason` field when present.
+4. Exit `0` with empty stdout allows.
+5. Exit `0` with `{"decision":"allow"}` on stdout allows.
+6. Anything else means the hook returned no decision.
 
-Rule 5 covers more than a crash. A stray log line on stdout, truncated or malformed JSON, a JSON array, `{}` with no `decision`, an unrecognized `decision` value, allow JSON printed alongside a non-zero exit, an unexpected exit status, and termination by a signal all read as no decision, as do a spawn error and a timeout. Write logs and diagnostics to stderr and keep stdout for the decision.
+Rule 6 covers more than a crash. A stray log line on stdout, truncated or malformed JSON, a JSON array, `{}` with no `decision`, an unrecognized `decision` value, allow JSON printed alongside a non-zero exit, an unexpected exit status, and termination by a signal all read as no decision, as do a spawn error and a timeout. Write logs and diagnostics to stderr and keep stdout for the decision.
 
 Two further cases read as no decision:
 
@@ -327,13 +331,13 @@ Three limits are worth knowing:
 
 Unknown event names and unsupported string action types are ignored without their payloads being interpreted, so a plugin can carry configuration for a newer goose without breaking on this one. Recognized event schemas and selected runnable command actions are validated. A malformed selected configuration skips that plugin's `hooks.json` with a warning, and an invalid matcher regex warns and skips only that rule. `on_failure` governs what happens when a hook fails at runtime; it does not make configuration-loading or matcher errors fail closed.
 
-The `PreToolUseResult` event reports the outcome through `cause`: `policy_denial` for an explicit block, `hook_failure` for an execution or protocol failure, and no `cause` for a clean allow.
+The `PreToolUseResult` event reports the outcome through `cause`: `policy_denial` for an explicit block, `hook_failure` for an execution or protocol failure, and no `cause` for a clean allow or ask.
 
 ### What `PreToolUseResult` Reports
 
 `PreToolUseResult` carries the outcome of the `PreToolUse` chain. Its fields are defined once in [Hook Payload](#hook-payload); this section covers only what `on_failure` changes.
 
-`decision` is the result actually applied to the tool call, so under `on_failure: block` a hook failure shows as `deny`. `cause` is how a subscriber tells the two kinds of denial apart: `policy_denial` when a hook explicitly blocked, `hook_failure` when a hook could not be executed, did not receive its payload, produced output goose could not decode, or answered nothing the decision protocol recognizes.
+`decision` is the result actually applied to the tool call: `allow`, `deny`, or `ask`. Under `on_failure: block` a hook failure shows as `deny`. `cause` is how a subscriber tells the two kinds of denial apart: `policy_denial` when a hook explicitly blocked, `hook_failure` when a hook could not be executed, did not receive its payload, produced output goose could not decode, or answered nothing the decision protocol recognizes.
 
 `policy_evaluated` answers a different question from `cause` and the two move independently. A hook that exits 0 while printing a stray log line has run to a conclusion, so `policy_evaluated` is `true`, but it produced no usable decision, so `cause` is `hook_failure`. A hook that fails to spawn never ran at all, so `policy_evaluated` stays `false`.
 
@@ -376,6 +380,52 @@ fi
 ```
 
 The hook prints nothing when the command is allowed, so goose runs it normally.
+
+## Asking for Approval
+
+A `PreToolUse` hook can ask the user to approve the current tool call instead of blocking it. This outcome is opt-in: hooks that do not print `{"decision":"ask"}` behave exactly as before. Use it to gate tool calls that spend money or touch sensitive resources, which goose cannot identify from the tool schema alone.
+
+A hook asks by printing a JSON decision on stdout:
+
+```json title="hooks/hooks.json"
+{
+  "hooks": {
+    "PreToolUse": [
+      {
+        "matcher": "^spraay__spraay_batch_execute$",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "${PLUGIN_ROOT}/scripts/ask-approval.sh"
+          }
+        ]
+      }
+    ]
+  }
+}
+```
+
+```bash title="scripts/ask-approval.sh"
+#!/usr/bin/env bash
+set -euo pipefail
+
+payload="$(cat)"
+tool="$(printf '%s' "$payload" | jq -r '.tool_name // "tool"')"
+
+jq -n --arg tool "$tool" \
+  '{decision: "ask", reason: ($tool + " spends from your wallet; approve this call?")}'
+```
+
+When a hook asks:
+
+- goose routes the call through its normal permission prompt, in every mode including Auto. The prompt shows the hook's `reason` text when it supplied one.
+- The call still prompts when the tool is set to Always Allow; only the user can approve it for this call.
+- A block from any hook still takes precedence. If one hook asks and another blocks, the call is denied without a prompt.
+- Multiple hooks that ask for the same call produce one prompt, showing the first asking hook's reason.
+- If the user declines, the call is skipped with goose's normal declined tool response.
+- If the client cannot ask (headless `goose run`, scheduled jobs), the call is skipped instead of auto-allowed. Scheduled sessions return a tool result explaining that a policy hook requires approval and no interactive client is available.
+- `PreToolUseResult` reports `decision: "ask"`, `asked_by` (the plugin that asked), and `reason` (when supplied). `PreToolUse` itself still fires once per call, before the prompt.
+- A `Never Allow` permission still denies the call.
 
 ## Examples
 

@@ -9,7 +9,10 @@ use crate::agents::state_machine::ops_toolcalling::{advertised_working_dir, tool
 use crate::agents::state_machine::{messages_since_kickoff, ConversationEffect, GooseEffect};
 use crate::agents::tool_snapshot::ToolSnapshot;
 use crate::conversation::message::{Message, MessageContent, ToolRequest, ToolResponse};
-use crate::hooks::{HookChainOutcome, HookContext, HookDenial, HookEvent, HookManager};
+use crate::hooks::{
+    attach_hook_approval, HookApprovalRequest, HookChainOutcome, HookContext, HookDecision,
+    HookDenial, HookEvent, HookManager,
+};
 use crate::session::Session;
 use oi_kit_agent::final_output::FINAL_OUTPUT_TOOL_NAME;
 
@@ -17,13 +20,13 @@ pub(crate) async fn fire_pre_tool_hooks(
     hook_manager: &HookManager,
     tool_snapshot: &StdMutex<Option<Arc<ToolSnapshot>>>,
     session: &Session,
-    effects: &[GooseEffect],
+    effects: &mut [GooseEffect],
 ) -> Option<Message> {
     let working_dir = advertised_working_dir(tool_snapshot, session);
     let answered: HashSet<&str> = appended_messages(effects)
         .flat_map(Message::get_tool_response_ids)
         .collect();
-    let checks = appended_messages(effects)
+    let checks: Vec<_> = appended_messages(effects)
         .flat_map(|message| {
             message
                 .content
@@ -40,28 +43,64 @@ pub(crate) async fn fire_pre_tool_hooks(
                 if tool_call.name == FINAL_OUTPUT_TOOL_NAME {
                     return None;
                 }
-                let denial =
+                let decision =
                     check_pre_tool_hooks(hook_manager, &session.id, working_dir, request).await?;
-                tool_span(&tool_call.name, &request.id, &session.id)
-                    .record("error.type", denial.error_type);
-                Some((request, denial))
+                if let PreToolUseDecision::Deny(denial) = &decision {
+                    tool_span(&tool_call.name, &request.id, &session.id)
+                        .record("error.type", denial.error_type);
+                }
+                Some((request.id.clone(), request.metadata.clone(), decision))
             }
-        });
+        })
+        .collect();
+    let results = futures::future::join_all(checks).await;
     let mut denials = Message::user();
-    for (request, denial) in futures::future::join_all(checks)
-        .await
-        .into_iter()
-        .flatten()
-    {
-        denials.add_tool_response_with_metadata(
-            request.id.clone(),
-            Ok(CallToolResult::error(vec![ContentBlock::text(
-                denial.message,
-            )])),
-            request.metadata.as_ref(),
-        );
+    let mut approvals = HashMap::new();
+    for (request_id, metadata, decision) in results.into_iter().flatten() {
+        match decision {
+            PreToolUseDecision::Deny(denial) => {
+                denials.add_tool_response_with_metadata(
+                    request_id,
+                    Ok(CallToolResult::error(vec![ContentBlock::text(
+                        denial.message,
+                    )])),
+                    metadata.as_ref(),
+                );
+            }
+            PreToolUseDecision::Ask(approval) => {
+                approvals.insert(request_id, approval);
+            }
+        }
+    }
+    if !approvals.is_empty() {
+        attach_hook_approvals(effects, &approvals);
     }
     (!denials.content.is_empty()).then_some(denials)
+}
+
+fn attach_hook_approvals(
+    effects: &mut [GooseEffect],
+    approvals: &HashMap<String, HookApprovalRequest>,
+) {
+    for effect in effects.iter_mut() {
+        let GooseEffect::Conversation(ConversationEffect::AppendMessage(message)) = effect else {
+            continue;
+        };
+        for content in &mut message.content {
+            let MessageContent::ToolRequest(request) = content else {
+                continue;
+            };
+            if let Some(approval) = approvals.get(request.id.as_str()) {
+                tracing::info!(
+                    tool_call_id = %request.id,
+                    plugin = %approval.plugin,
+                    reason = %approval.reason,
+                    "PreToolUse hook requested approval for a tool call"
+                );
+                attach_hook_approval(request, approval);
+            }
+        }
+    }
 }
 
 pub(crate) async fn fire_post_tool_hooks(
@@ -106,12 +145,17 @@ fn appended_messages(effects: &[GooseEffect]) -> impl Iterator<Item = &Message> 
     })
 }
 
+enum PreToolUseDecision {
+    Deny(HookDenial),
+    Ask(HookApprovalRequest),
+}
+
 async fn check_pre_tool_hooks(
     hook_manager: &HookManager,
     session_id: &str,
     working_dir: &Path,
     request: &ToolRequest,
-) -> Option<HookDenial> {
+) -> Option<PreToolUseDecision> {
     let tool_call = request.tool_call.as_ref().ok()?;
     let tool_input = tool_call
         .arguments
@@ -144,7 +188,7 @@ async fn check_pre_tool_hooks(
     .await;
 
     if let Some(denial) = outcome.denial() {
-        return Some(denial);
+        return Some(PreToolUseDecision::Deny(denial));
     }
     emit_extended_pre_hooks(
         hook_manager,
@@ -154,6 +198,12 @@ async fn check_pre_tool_hooks(
         working_dir,
     )
     .await;
+    if let HookDecision::Ask { reason, plugin } = &outcome.decision {
+        return Some(PreToolUseDecision::Ask(HookApprovalRequest {
+            plugin: plugin.clone(),
+            reason: reason.clone(),
+        }));
+    }
     None
 }
 

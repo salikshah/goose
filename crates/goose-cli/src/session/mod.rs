@@ -1439,19 +1439,29 @@ impl CliSession {
                                     // bypass the safety contract those modes are meant to enforce.
                                     let config = Config::global();
                                     let goose_mode = config.get_goose_mode().unwrap_or(GooseMode::Auto);
-                                    if goose_mode == GooseMode::Approve || goose_mode == GooseMode::SmartApprove {
-                                        cancel_token_clone.cancel();
-                                        drain_stopped_run(&mut stream, &mut self.messages, &mut last_usage).await;
-                                        return Err(anyhow::anyhow!(
-                                            "Tool approval required in non-interactive mode with GooseMode::{goose_mode}. \
-                                             This is an invalid configuration — Approve/SmartApprove modes require an \
-                                             interactive terminal. Use GooseMode::Auto for headless sessions."
-                                        ));
+                                    match headless_confirmation(&message, goose_mode) {
+                                        HeadlessConfirmation::SkipHookApproval => {
+                                            tracing::warn!(
+                                                "Tool approval requested by a policy hook in non-interactive mode, skipping the tool call"
+                                            );
+                                            Permission::DenyOnce
+                                        }
+                                        HeadlessConfirmation::UnsupportedMode(goose_mode) => {
+                                            cancel_token_clone.cancel();
+                                            drain_stopped_run(&mut stream, &mut self.messages, &mut last_usage).await;
+                                            return Err(anyhow::anyhow!(
+                                                "Tool approval required in non-interactive mode with GooseMode::{goose_mode}. \
+                                                 This is an invalid configuration — Approve/SmartApprove modes require an \
+                                                 interactive terminal. Use GooseMode::Auto for headless sessions."
+                                            ));
+                                        }
+                                        HeadlessConfirmation::AutoAllow => {
+                                            tracing::warn!(
+                                                "Tool confirmation required in non-interactive mode, auto-allowing"
+                                            );
+                                            Permission::AllowOnce
+                                        }
                                     }
-                                    tracing::warn!(
-                                        "Tool confirmation required in non-interactive mode, auto-allowing"
-                                    );
-                                    Permission::AllowOnce
                                 };
 
                                 let cancelled_by_user = selected_permission == Permission::Cancel;
@@ -2369,6 +2379,22 @@ fn find_tool_confirmation(message: &Message) -> Option<ToolConfirmationRequest> 
         }
         None
     })
+}
+
+enum HeadlessConfirmation {
+    SkipHookApproval,
+    AutoAllow,
+    UnsupportedMode(GooseMode),
+}
+
+fn headless_confirmation(message: &Message, goose_mode: GooseMode) -> HeadlessConfirmation {
+    if goose::hooks::confirmation_requests_hook_approval(message) {
+        HeadlessConfirmation::SkipHookApproval
+    } else if goose_mode == GooseMode::Approve || goose_mode == GooseMode::SmartApprove {
+        HeadlessConfirmation::UnsupportedMode(goose_mode)
+    } else {
+        HeadlessConfirmation::AutoAllow
+    }
 }
 
 /// Extract elicitation request from a message
@@ -3648,5 +3674,45 @@ mod tests {
             .unwrap()
             .current_session_provider
             .is_empty());
+    }
+
+    #[test]
+    fn headless_confirmation_skips_hook_requested_approval_in_every_mode() {
+        let arguments = json!({ "value": 1 }).as_object().unwrap().clone();
+        let mut hook_message = Message::assistant().with_action_required(
+            "call-1",
+            "calculator__add".to_string(),
+            arguments.clone(),
+            Some("spends money".to_string()),
+        );
+        hook_message.metadata.set_operation_note(
+            "tool_approval",
+            "confirmation_metadata",
+            json!({ "goose.hook_approval": true }),
+        );
+        for mode in [GooseMode::Auto, GooseMode::Approve, GooseMode::SmartApprove] {
+            assert!(
+                matches!(
+                    headless_confirmation(&hook_message, mode),
+                    HeadlessConfirmation::SkipHookApproval
+                ),
+                "{mode:?} must skip a hook-requested approval without a client to ask"
+            );
+        }
+
+        let ordinary = Message::assistant().with_action_required(
+            "call-2",
+            "calculator__add".to_string(),
+            arguments,
+            None,
+        );
+        assert!(matches!(
+            headless_confirmation(&ordinary, GooseMode::Auto),
+            HeadlessConfirmation::AutoAllow
+        ));
+        assert!(matches!(
+            headless_confirmation(&ordinary, GooseMode::Approve),
+            HeadlessConfirmation::UnsupportedMode(GooseMode::Approve)
+        ));
     }
 }

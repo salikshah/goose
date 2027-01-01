@@ -92,7 +92,7 @@ impl Operation<Session, GooseEffect> for StopHookOperation {
             .emit_blocking(HookEvent::Stop, context)
             .await
         {
-            HookDecision::Allow => return yielded(),
+            HookDecision::Allow | HookDecision::Ask { .. } => return yielded(),
             HookDecision::Deny { reason, plugin } => (reason, plugin),
         };
         let denials = messages

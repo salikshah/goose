@@ -66,6 +66,13 @@ pub trait ToolApproval<S>: MaybeSend + MaybeSync {
     }
 }
 
+/// Metadata a [`ToolApproval`] attached to a tool confirmation request.
+pub fn confirmation_metadata(message: &Message) -> Option<&serde_json::Value> {
+    message
+        .metadata
+        .operation_note(APPROVAL_OPERATION, CONFIRMATION_METADATA)
+}
+
 pub fn confirmation_response_message(tool_call_id: &str, permission: Permission) -> Message {
     Message::user()
         .with_visibility(false, false)

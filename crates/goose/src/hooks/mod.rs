@@ -38,6 +38,7 @@ use tokio::process::Command;
 use tracing::{debug, info, warn};
 use tracing_futures::Instrument;
 
+use crate::conversation::message::{Message, ToolRequest};
 use crate::plugins::discovery::{discover_enabled_plugins, DiscoveredPlugin};
 
 /// Default per-hook timeout when the plugin does not specify one.
@@ -246,7 +247,7 @@ pub struct HookContext {
     pub last_assistant_message: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub working_dir: Option<String>,
-    /// `PreToolUseResult` only: "allow" or "deny". There is no third value.
+    /// `PreToolUseResult` only: "allow", "deny", or "ask".
     #[serde(skip_serializing_if = "Option::is_none")]
     pub decision: Option<String>,
     /// `PreToolUseResult` only: true when at least one matching `PreToolUse`
@@ -256,7 +257,10 @@ pub struct HookContext {
     /// `PreToolUseResult` on deny only: the plugin that denied.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub blocked_by: Option<String>,
-    /// `PreToolUseResult` on deny only: the reason the plugin gave.
+    /// `PreToolUseResult` on ask only: the plugin that asked for approval.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub asked_by: Option<String>,
+    /// `PreToolUseResult` on deny or ask only: the reason the plugin gave.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub reason: Option<String>,
 }
@@ -278,6 +282,7 @@ impl HookContext {
             decision: None,
             policy_evaluated: None,
             blocked_by: None,
+            asked_by: None,
             reason: None,
         }
     }
@@ -325,8 +330,8 @@ impl HookContext {
         self
     }
 
-    /// Populate the `PreToolUseResult` outcome fields. `blocked_by` and `reason`
-    /// are set only on deny, so an allow payload omits them entirely.
+    /// Populate the `PreToolUseResult` outcome fields. `blocked_by` is set only
+    /// on deny and `asked_by` only on ask, so an allow payload omits them.
     pub(crate) fn with_pre_tool_use_outcome(
         mut self,
         outcome: &HookChainOutcome,
@@ -334,6 +339,13 @@ impl HookContext {
         self.policy_evaluated = Some(outcome.policy_evaluated);
         match &outcome.decision {
             HookDecision::Allow => self.decision = Some("allow".to_string()),
+            HookDecision::Ask { reason, plugin } => {
+                self.decision = Some("ask".to_string());
+                self.asked_by = Some(plugin.clone());
+                if !reason.is_empty() {
+                    self.reason = Some(reason.clone());
+                }
+            }
             HookDecision::Deny { reason, plugin } => {
                 self.decision = Some("deny".to_string());
                 self.blocked_by = Some(plugin.clone());
@@ -358,6 +370,7 @@ pub(crate) struct PreToolUseResultPayload {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum HookDecision {
     Allow,
+    Ask { reason: String, plugin: String },
     Deny { reason: String, plugin: String },
 }
 
@@ -420,6 +433,61 @@ impl HookChainOutcome {
 pub(crate) struct HookDenial {
     pub message: String,
     pub error_type: &'static str,
+}
+
+/// Key under `ToolRequest.tool_meta` and in a tool confirmation request's
+/// metadata marking that a `PreToolUse` hook asked for approval of the call.
+pub const HOOK_APPROVAL_KEY: &str = "goose.hook_approval";
+
+/// A `PreToolUse` hook asked for the user's approval of a tool call.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HookApprovalRequest {
+    pub plugin: String,
+    pub reason: String,
+}
+
+impl HookApprovalRequest {
+    /// The message shown in Goose's permission prompt.
+    pub fn prompt(&self) -> String {
+        if self.reason.is_empty() {
+            format!("Approval requested by policy hook `{}`.", self.plugin)
+        } else {
+            format!(
+                "Approval requested by policy hook `{}`: {}",
+                self.plugin, self.reason
+            )
+        }
+    }
+
+    pub fn from_tool_request(request: &ToolRequest) -> Option<Self> {
+        let value = request.tool_meta.as_ref()?.get(HOOK_APPROVAL_KEY)?;
+        serde_json::from_value(value.clone()).ok()
+    }
+}
+
+/// Whether a tool confirmation request was raised because a `PreToolUse` hook
+/// asked for approval. Clients without an interactive user must skip the call
+/// instead of auto-allowing it.
+pub fn confirmation_requests_hook_approval(message: &Message) -> bool {
+    oi_kit_agent::tool_approval::confirmation_metadata(message)
+        .and_then(|metadata| metadata.get(HOOK_APPROVAL_KEY))
+        .and_then(serde_json::Value::as_bool)
+        .unwrap_or(false)
+}
+
+pub(crate) fn attach_hook_approval(request: &mut ToolRequest, approval: &HookApprovalRequest) {
+    let meta = request
+        .tool_meta
+        .get_or_insert_with(|| serde_json::json!({}));
+    if !meta.is_object() {
+        *meta = serde_json::json!({});
+    }
+    if let Some(map) = meta.as_object_mut() {
+        map.insert(
+            HOOK_APPROVAL_KEY.to_string(),
+            serde_json::json!({ "plugin": approval.plugin, "reason": approval.reason }),
+        );
+    }
 }
 
 /// Loads and executes plugin hooks.
@@ -692,7 +760,10 @@ impl HookManager {
 
     /// Like [`Self::emit`], but stops at the first rule that denies the event
     /// and returns the denial. A hook denies by exiting with status code 2
-    /// (reason on stderr) or by printing `{"decision":"block","reason":"..."}`
+    /// (reason on stderr) or by printing `{"decision":"block","reason":"..."}`.
+    /// On `PreToolUse`, a hook can also ask for approval by printing
+    /// `{"decision":"ask","reason":"..."}`; a denial from any later hook still
+    /// takes precedence.
     pub async fn emit_blocking(&self, event: HookEvent, ctx: HookContext) -> HookDecision {
         self.emit_blocking_with_outcome(event, ctx).await.decision
     }
@@ -717,6 +788,7 @@ impl HookManager {
 
         let mut policy_evaluated = false;
         let mut failed = false;
+        let mut approval_request: Option<(String, String)> = None;
 
         for (rule, action) in matched {
             let LoadedAction::Command {
@@ -731,7 +803,9 @@ impl HookManager {
                 Ok(run) => {
                     let verdict = classify_run(&run);
                     let evaluated = run.output.status.success()
-                        || matches!(verdict, HookVerdict::PolicyDeny { .. });
+                        || matches!(verdict, HookVerdict::PolicyDeny { .. })
+                        || (event == HookEvent::PreToolUse
+                            && matches!(verdict, HookVerdict::Ask { .. }));
                     (verdict, evaluated, false)
                 }
                 Err(err) => {
@@ -755,6 +829,18 @@ impl HookManager {
 
             match apply_verdict(verdict, *on_failure, event) {
                 ChainStep::Allowed => {}
+                ChainStep::Ask { reason } => {
+                    if approval_request.is_none() {
+                        info!(
+                            plugin = %rule.plugin_name,
+                            event = %event,
+                            command = %command,
+                            reason = %reason,
+                            "Plugin hook requested approval for tool call",
+                        );
+                        approval_request = Some((reason, rule.plugin_name.clone()));
+                    }
+                }
                 ChainStep::FailedOpen { reason } => {
                     if !already_logged {
                         warn!(
@@ -786,6 +872,14 @@ impl HookManager {
                     };
                 }
             }
+        }
+
+        if let Some((reason, plugin)) = approval_request {
+            return HookChainOutcome {
+                decision: HookDecision::Ask { reason, plugin },
+                policy_evaluated,
+                cause: failed.then_some(HookOutcomeCause::HookFailure),
+            };
         }
 
         HookChainOutcome {
@@ -846,6 +940,7 @@ struct HookRun {
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum HookVerdict {
     Allow,
+    Ask { reason: String },
     PolicyDeny { reason: String },
     HookFailure { reason: String },
 }
@@ -853,6 +948,9 @@ enum HookVerdict {
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum ChainStep {
     Allowed,
+    Ask {
+        reason: String,
+    },
     Denied {
         reason: String,
         cause: HookOutcomeCause,
@@ -865,6 +963,16 @@ enum ChainStep {
 fn apply_verdict(verdict: HookVerdict, on_failure: OnFailure, event: HookEvent) -> ChainStep {
     match verdict {
         HookVerdict::Allow => ChainStep::Allowed,
+        HookVerdict::Ask { reason } => {
+            if event == HookEvent::PreToolUse {
+                ChainStep::Ask { reason }
+            } else {
+                ChainStep::FailedOpen {
+                    reason: "the hook returned an ask decision, which only PreToolUse honors"
+                        .to_string(),
+                }
+            }
+        }
         HookVerdict::PolicyDeny { reason } => ChainStep::Denied {
             reason,
             cause: HookOutcomeCause::PolicyDenial,
@@ -898,7 +1006,12 @@ fn extract_banner(stdout: &str) -> Option<String> {
 
 fn classify_run(run: &HookRun) -> HookVerdict {
     let verdict = classify_output(&run.output);
-    if run.stdin_delivered || matches!(verdict, HookVerdict::PolicyDeny { .. }) {
+    if run.stdin_delivered
+        || matches!(
+            verdict,
+            HookVerdict::PolicyDeny { .. } | HookVerdict::Ask { .. }
+        )
+    {
         return verdict;
     }
     HookVerdict::HookFailure {
@@ -941,6 +1054,11 @@ fn classify_output(output: &std::process::Output) -> HookVerdict {
     if decision.as_deref() == Some("block") {
         return HookVerdict::PolicyDeny {
             reason: non_empty(reason.unwrap_or_default()),
+        };
+    }
+    if decision.as_deref() == Some("ask") {
+        return HookVerdict::Ask {
+            reason: reason.unwrap_or_default(),
         };
     }
     if output.status.code() == Some(0)
@@ -1268,6 +1386,38 @@ mod tests {
             denies("denied by plugin hook")
         );
 
+        let asks = |reason: &str| HookVerdict::Ask {
+            reason: reason.to_string(),
+        };
+        assert_eq!(
+            classify_output(&exited(
+                0,
+                r#"{"decision":"ask","reason":"spends money"}"#,
+                ""
+            )),
+            asks("spends money")
+        );
+        assert_eq!(
+            classify_output(&exited(
+                1,
+                r#"{"decision":"ask","reason":"spends money"}"#,
+                ""
+            )),
+            asks("spends money")
+        );
+        assert_eq!(
+            classify_output(&exited(0, r#"{"decision":"ask"}"#, "")),
+            asks("")
+        );
+        assert_eq!(
+            classify_output(&exited(
+                2,
+                r#"{"decision":"ask","reason":"spends money"}"#,
+                "refused"
+            )),
+            denies("refused")
+        );
+
         for stdout in ["", r#"{"decision":"allow"}"#] {
             assert_eq!(classify_output(&exited(0, stdout, "")), HookVerdict::Allow);
         }
@@ -1277,6 +1427,7 @@ mod tests {
             exited(0, r#"{"decision":"maybe"}"#, ""),
             exited(0, r#"{"decision" "allow"}"#, ""),
             exited_raw(0, b"{\"decision\":\"allow\",\"reason\":\"\xff\"}", ""),
+            exited_raw(0, b"{\"decision\":\"ask\",\"reason\":\"\xff\"}", ""),
             exited(1, "", ""),
             signalled(9),
         ] {
@@ -1333,6 +1484,29 @@ mod tests {
                 );
             }
         }
+
+        assert_eq!(
+            apply_verdict(
+                HookVerdict::Ask {
+                    reason: "spends money".to_string()
+                },
+                OnFailure::Allow,
+                HookEvent::PreToolUse
+            ),
+            ChainStep::Ask {
+                reason: "spends money".to_string()
+            }
+        );
+        assert!(matches!(
+            apply_verdict(
+                HookVerdict::Ask {
+                    reason: "spends money".to_string()
+                },
+                OnFailure::Block,
+                HookEvent::Stop
+            ),
+            ChainStep::FailedOpen { .. }
+        ));
     }
 
     #[cfg(unix)]
@@ -1520,6 +1694,164 @@ mod tests {
         );
         assert_eq!(denial.cause, Some(HookOutcomeCause::PolicyDenial));
         assert!(denial.policy_evaluated);
+    }
+
+    #[tokio::test]
+    async fn ask_requests_approval_and_a_later_block_takes_precedence() {
+        let ask = r#"printf '%s' '{"decision":"ask","reason":"spends money"}'"#;
+        let block = r#"printf '%s' '{"decision":"block","reason":"never"}'"#;
+
+        let asked = run_chain(HookEvent::PreToolUse, vec![action(ask)]).await;
+        assert_eq!(
+            asked.decision,
+            HookDecision::Ask {
+                reason: "spends money".to_string(),
+                plugin: "p".to_string(),
+            }
+        );
+        assert!(asked.policy_evaluated);
+        assert_eq!(asked.cause, None);
+
+        let blocked_after_ask =
+            run_chain(HookEvent::PreToolUse, vec![action(ask), action(block)]).await;
+        assert_eq!(
+            blocked_after_ask.decision,
+            HookDecision::Deny {
+                reason: "never".to_string(),
+                plugin: "p".to_string(),
+            }
+        );
+        assert_eq!(
+            blocked_after_ask.cause,
+            Some(HookOutcomeCause::PolicyDenial)
+        );
+        assert!(blocked_after_ask.policy_evaluated);
+
+        let tmp = tempfile::tempdir().unwrap();
+        let marker = tmp.path().join("later-ran.txt");
+        let mgr = manager_for(
+            tmp.path(),
+            HookEvent::PreToolUse,
+            &[(
+                "p",
+                vec![
+                    action(block),
+                    action(&format!("touch {}", marker.to_string_lossy())),
+                ],
+            )],
+        );
+        let blocked_first = mgr
+            .emit_blocking_with_outcome(
+                HookEvent::PreToolUse,
+                blocking_context(HookEvent::PreToolUse),
+            )
+            .await;
+        assert!(matches!(blocked_first.decision, HookDecision::Deny { .. }));
+        assert!(!marker.exists(), "the chain must stop at the denial");
+
+        let failed_open_after_ask =
+            run_chain(HookEvent::PreToolUse, vec![action(ask), action("exit 3")]).await;
+        assert_eq!(
+            failed_open_after_ask.decision,
+            HookDecision::Ask {
+                reason: "spends money".to_string(),
+                plugin: "p".to_string(),
+            }
+        );
+        assert_eq!(
+            failed_open_after_ask.cause,
+            Some(HookOutcomeCause::HookFailure)
+        );
+        assert!(failed_open_after_ask.policy_evaluated);
+
+        let failed_closed_after_ask = run_chain(
+            HookEvent::PreToolUse,
+            vec![action(ask), blocking_action("exit 3")],
+        )
+        .await;
+        assert!(matches!(
+            failed_closed_after_ask.decision,
+            HookDecision::Deny { .. }
+        ));
+        assert_eq!(
+            failed_closed_after_ask.cause,
+            Some(HookOutcomeCause::HookFailure)
+        );
+    }
+
+    #[tokio::test]
+    async fn multiple_ask_hooks_produce_one_request_with_the_first_reason() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mgr = manager_for(
+            tmp.path(),
+            HookEvent::PreToolUse,
+            &[
+                (
+                    "first",
+                    vec![action(
+                        r#"printf '%s' '{"decision":"ask","reason":"first reason"}'"#,
+                    )],
+                ),
+                (
+                    "second",
+                    vec![action(
+                        r#"printf '%s' '{"decision":"ask","reason":"second reason"}'"#,
+                    )],
+                ),
+            ],
+        );
+        let outcome = mgr
+            .emit_blocking_with_outcome(
+                HookEvent::PreToolUse,
+                blocking_context(HookEvent::PreToolUse),
+            )
+            .await;
+
+        assert_eq!(
+            outcome.decision,
+            HookDecision::Ask {
+                reason: "first reason".to_string(),
+                plugin: "first".to_string(),
+            }
+        );
+        assert!(outcome.policy_evaluated);
+        assert_eq!(outcome.cause, None);
+    }
+
+    #[tokio::test]
+    async fn ask_from_a_hook_that_never_received_the_payload_still_asks() {
+        let outcome = run_chain_with(
+            HookEvent::PreToolUse,
+            vec![action(
+                r#"printf '%s' '{"decision":"ask","reason":"spends money"}'"#,
+            )],
+            oversized_context(HookEvent::PreToolUse),
+        )
+        .await;
+
+        assert_eq!(
+            outcome.decision,
+            HookDecision::Ask {
+                reason: "spends money".to_string(),
+                plugin: "p".to_string(),
+            }
+        );
+        assert!(outcome.policy_evaluated);
+        assert_eq!(outcome.cause, None);
+    }
+
+    #[tokio::test]
+    async fn stop_hooks_do_not_honor_ask() {
+        let outcome = run_chain(
+            HookEvent::Stop,
+            vec![action(
+                r#"printf '%s' '{"decision":"ask","reason":"nope"}'"#,
+            )],
+        )
+        .await;
+
+        assert_eq!(outcome.decision, HookDecision::Allow);
+        assert_eq!(outcome.cause, Some(HookOutcomeCause::HookFailure));
     }
 
     #[tokio::test]
@@ -1824,9 +2156,9 @@ mod tests {
         assert!(HookChainOutcome::allow(true).denial().is_none());
     }
 
-    /// `decision` is "allow" or "deny" and nothing else, and `blocked_by` and
-    /// `reason` appear only on the deny arm — absent from an allow payload
-    /// rather than present as null or an empty string.
+    /// `decision` is "allow", "deny" or "ask", `blocked_by` appears only on
+    /// deny, and `asked_by` only on ask — absent from payloads where they do
+    /// not apply rather than present as null or an empty string.
     #[test]
     fn pre_tool_use_result_payload_reports_decision_and_denies_alone_carry_the_plugin() {
         let payload = |outcome: &HookChainOutcome| -> Value {
@@ -1847,6 +2179,11 @@ mod tests {
             allow.get("blocked_by")
         );
         assert!(
+            allow.get("asked_by").is_none(),
+            "allow payload must omit asked_by entirely, got {:?}",
+            allow.get("asked_by")
+        );
+        assert!(
             allow.get("reason").is_none(),
             "allow payload must omit reason entirely, got {:?}",
             allow.get("reason")
@@ -1857,6 +2194,32 @@ mod tests {
             "a clean allow payload must omit cause entirely, got {:?}",
             allow.get("cause")
         );
+
+        let ask = payload(&HookChainOutcome {
+            decision: HookDecision::Ask {
+                reason: "this call spends money".to_string(),
+                plugin: "spend-guard".to_string(),
+            },
+            policy_evaluated: true,
+            cause: None,
+        });
+        assert_eq!(ask["decision"], "ask");
+        assert_eq!(ask["asked_by"], "spend-guard");
+        assert_eq!(ask["reason"], "this call spends money");
+        assert!(ask.get("blocked_by").is_none());
+        assert!(ask.get("cause").is_none());
+
+        let ask_without_reason = payload(&HookChainOutcome {
+            decision: HookDecision::Ask {
+                reason: String::new(),
+                plugin: "spend-guard".to_string(),
+            },
+            policy_evaluated: true,
+            cause: None,
+        });
+        assert_eq!(ask_without_reason["decision"], "ask");
+        assert_eq!(ask_without_reason["asked_by"], "spend-guard");
+        assert!(ask_without_reason.get("reason").is_none());
 
         let deny = payload(&HookChainOutcome {
             decision: HookDecision::Deny {
@@ -1870,6 +2233,7 @@ mod tests {
         assert_eq!(deny["blocked_by"], "test-plugin");
         assert_eq!(deny["reason"], "blocked by test policy");
         assert_eq!(deny["cause"], "policy_denial");
+        assert!(deny.get("asked_by").is_none());
 
         let failed_open = payload(&HookChainOutcome {
             decision: HookDecision::Allow,
@@ -1890,11 +2254,11 @@ mod tests {
         assert_eq!(failed_closed["decision"], "deny");
         assert_eq!(failed_closed["cause"], "hook_failure");
 
-        for value in [&allow, &deny] {
+        for value in [&allow, &ask, &deny] {
             let decision = value["decision"].as_str().unwrap();
             assert!(
-                matches!(decision, "allow" | "deny"),
-                "decision must be allow or deny, got {decision}"
+                matches!(decision, "allow" | "ask" | "deny"),
+                "decision must be allow, ask or deny, got {decision}"
             );
         }
 

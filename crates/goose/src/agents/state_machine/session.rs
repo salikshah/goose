@@ -294,7 +294,7 @@ pub(crate) async fn run(
         let session = runtime.load(session_id).await?;
         let mut result = machine.step(&session, emit).await?;
         let pre_tool_hooks =
-            fire_pre_tool_hooks(hook_manager, tool_snapshot, &session, &result.effects);
+            fire_pre_tool_hooks(hook_manager, tool_snapshot, &session, &mut result.effects);
         if let Some(Some(denials)) = emit
             .cancel_token()
             .run_until_cancelled(pre_tool_hooks)
